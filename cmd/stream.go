@@ -9,27 +9,24 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/spf13/cobra"
 )
 
-type Trade struct {
-	Type string `json:"type"`
-	Data []struct {
-		Symbol string  `json:"s"`
-		Price  float64 `json:"p"`
-		Volume float64 `json:"v"`
-		Time   int64   `json:"t"`
-	} `json:"data"`
+type StockPrice struct {
+	Symbol string
+	Price  float64
+	Volume float64
+	Time   int64
 }
 
 var (
-	symbols []string
+	symbols string
 	token   string
 )
 
-// streamCmd defines the CLI command
 var streamCmd = &cobra.Command{
 	Use:   "stream",
 	Short: "Stream live prices from Finnhub WebSocket API",
@@ -39,12 +36,9 @@ var streamCmd = &cobra.Command{
 }
 
 func init() {
-	// Add flags
-	streamCmd.Flags().StringSliceVarP(&symbols, "symbols", "s", nil, "Comma-separated list of stock symbols (required)")
+	streamCmd.Flags().StringVarP(&symbols, "symbols", "s", "", "Comma-separated list of stock symbols (required)")
 	streamCmd.Flags().StringVarP(&token, "token", "t", "", "Finnhub API token (required)")
 	streamCmd.MarkFlagRequired("token")
-
-	// Attach command to root
 	RootCmd.AddCommand(streamCmd)
 }
 
@@ -52,45 +46,76 @@ func runStream() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	symbolList := strings.Split(symbols, ",")
 	url := fmt.Sprintf("wss://ws.finnhub.io?token=%s", token)
-	fmt.Printf(" Connecting to Finnhub WebSocket...\n")
 
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
-		log.Fatalf("Connection failed")
+		log.Fatalf("Connection failed: %v", err)
 	}
-
 	defer conn.Close()
 
-	// Subscribe to all Symbols
-	for _, sym := range symbols {
-		sub := fmt.Sprintf(`{"type":"subscribe","symbol":"%s"}`, strings.ToUpper(sym))
-		conn.WriteMessage(websocket.TextMessage, []byte(sub))
-		fmt.Printf("Subscribed to %s\n", strings.ToUpper(sym))
+	fmt.Println("✅ Connected to Finnhub WebSocket")
+
+	for _, s := range symbolList {
+		msg, _ := json.Marshal(map[string]any{
+			"type":   "subscribe",
+			"symbol": strings.TrimSpace(s),
+		})
+		conn.WriteMessage(websocket.TextMessage, msg)
+		fmt.Println("📡 Subscribed to:", s)
 	}
 
-	fmt.Println("Streaming live prices... (Press Ctrl+C to stop)")
+	priceCh := make(chan StockPrice, 100)
+
+	for _, s := range symbolList {
+		go monitorSymbol(strings.TrimSpace(s), priceCh)
+	}
+
+	// Reader goroutine
+	go func() {
+		for {
+			var msg map[string]any
+			if err := conn.ReadJSON(&msg); err != nil {
+				log.Printf("Read error: %v", err)
+				return
+			}
+			if data, ok := msg["data"].([]any); ok {
+				for _, d := range data {
+					entry := d.(map[string]any)
+					priceCh <- StockPrice{
+						Symbol: entry["s"].(string),
+						Price:  entry["p"].(float64),
+						Volume: entry["v"].(float64),
+						Time:   int64(entry["t"].(float64)),
+					}
+				}
+			}
+		}
+	}()
+
+	// Block until Ctrl+C
+	<-ctx.Done()
+	fmt.Println("Stopping stream...")
+}
+
+func monitorSymbol(symbol string, priceCh <-chan StockPrice) {
+	lastUpdate := time.Now()
+	timeout := 15 * time.Second
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
-			fmt.Println("Stopping stream...")
-			return
-		default:
-			_, message, err := conn.ReadMessage()
-			if err != nil {
-				log.Printf("Read error: %v", err)
-				continue
-			}
-			var trade Trade
-			if err := json.Unmarshal(message, &trade); err != nil {
-				continue
+		case price := <-priceCh:
+			if price.Symbol == symbol {
+				lastUpdate = time.Now()
+				fmt.Printf("%s | $%.2f | Vol: %.2f\n", price.Symbol, price.Price, price.Volume)
 			}
 
-			if trade.Type == "trade" {
-				for _, d := range trade.Data {
-					fmt.Printf(" %s | $%.2f | Vol: %.2f\n", d.Symbol, d.Price, d.Volume)
-				}
+		case <-ticker.C:
+			if time.Since(lastUpdate) > timeout {
+				fmt.Printf("No recent data for %s — market may be closed\n", symbol)
 			}
 		}
 	}
